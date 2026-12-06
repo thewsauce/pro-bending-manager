@@ -1,36 +1,47 @@
 // src/main.js
-// Pro-Bending Manager — UI orchestrator + announcer + robust roster loader.
-// This version matches the IDs used in index.html in your zip.
+// Pro-Bending Manager — UI orchestrator: match state, rounds, announcer, graph, team picker.
 
 import { simulateRound, recoverBetweenRounds } from "./sim.js";
 import { buildAnnouncer } from "./announcer.js";
 import { mulberry32 } from "./util.js";
+import { loadRosters } from "./data.js";
+import { applyRoundVariance } from "./variance.js";
+import { summarizeRound } from "./summary.js";
+import { firstMoverDecision } from "./start_order.js";
+import { setupTeamModal } from "./team_modal.js";
 
-/* ---------------- DOM wires (match your HTML) ---------------- */
+/* ---------------- DOM wires ---------------- */
+const $ = (id) => document.getElementById(id);
 const els = {
-  run:      document.getElementById("runBtn"),
-  next:     document.getElementById("nextBtn"),
-  reset:    document.getElementById("resetBtn"),
-  seed:     document.getElementById("seed"),
-  dt:       document.getElementById("dt"),
-  result:   document.getElementById("result"),
-  blueBox:  document.getElementById("blueRoster"),
-  redBox:   document.getElementById("redRoster"),
-  log:      document.getElementById("log"),
-  summary:  document.getElementById("summary"),
-  graph:    document.getElementById("graph"),
-  boot:     document.getElementById("boot"),
+  run:      $("runBtn"),
+  next:     $("nextBtn"),
+  reset:    $("resetBtn"),
+  roundNo:  $("roundNo"),
+  seed:     $("seed"),
+  dt:       $("dt"),
+  ticks:    $("ticksAuto"),
+  variance: $("variance"),
+  slow:     $("slow"),
+  cadence:  $("cadence"),
+  result:   $("result"),
+  blueBox:  $("blueRoster"),
+  redBox:   $("redRoster"),
+  log:      $("log"),
+  summary:  $("summary"),
+  graph:    $("graph"),
+  boot:     $("boot"),
 };
+
+const ROUNDS_TO_WIN = 2; // best of 3
 
 const setText   = (el, s) => { if (el) el.textContent = s; };
 const appendTxt = (el, s) => { if (el) el.textContent = (el.textContent ? el.textContent + "\n" : "") + s; };
 const f1        = (x) => Number.isFinite(x) ? x.toFixed(1) : "0.0";
+const sleep     = (ms) => new Promise(r => setTimeout(r, ms));
 
-/* ---------------- Roster loading (GH Pages + your data.js) ---------------- */
+/* ---------------- Roster loading ---------------- */
 async function loadRoster() {
-  const tried = [];
-
-  // 1) Inline script support
+  // 1) Inline <script id="roster-json"> support
   const tag = document.getElementById("roster-json");
   if (tag?.textContent?.trim()) {
     try {
@@ -40,51 +51,26 @@ async function loadRoster() {
     } catch (e) { console.warn("[roster] inline parse failed", e); }
   }
 
-  // 2) JSON files (plural first — your zip uses src/rosters.json)
-  const plain = [
-    "src/rosters.json", "./src/rosters.json",
-    "src/roster.json",  "./src/roster.json",
-    "rosters.json",     "./rosters.json",
-    "roster.json",      "./roster.json", "/roster.json"
-  ];
-  for (const u of plain) {
-    tried.push(u);
-    try {
-      const r = await fetch(u, { cache: "no-cache" });
-      if (r.ok) {
-        setText(els.boot, `Rosters loaded (${u}).`);
-        return await r.json();
-      }
-    } catch (e) {
-      console.debug("[roster] fetch error", u, e);
-    }
-  }
-
-  // 3) data.js loader (your current file exports loadRosters())
+  // 2) Bundled src/rosters.json via data.js (works in dev and on GitHub Pages)
   try {
-    const mod = await import("./data.js");
-    if (typeof mod?.loadRosters === "function") {
-      const j = await mod.loadRosters();
-      setText(els.boot, "Rosters loaded (data.js loader).");
-      return j;
-    }
+    const j = await loadRosters();
+    if (j?.players && j?.teams) return j;
   } catch (e) {
     console.warn("[roster] data.js loader failed", e);
   }
 
-  // 4) Global injected
-  if (globalThis.ROSTER && typeof globalThis.ROSTER === "object") {
-    setText(els.boot, "Rosters loaded (global).");
-    return globalThis.ROSTER;
-  }
+  // 3) Global injected
+  if (globalThis.ROSTER && typeof globalThis.ROSTER === "object") return globalThis.ROSTER;
 
-  setText(els.boot, `Failed to load rosters. Tried: ${tried.join(", ")}`);
+  setText(els.boot, "Failed to load rosters.");
   throw new Error("Roster load failed");
 }
 
 /* ---------------- Team helpers ---------------- */
-const cloneP   = (p) => ({ ...p });
-const buildTeam = (roster, ids) => (ids || []).map(id => cloneP(roster.players[id] ?? {}));
+const buildTeam = (roster, ids) => (ids || []).map(id => ({ id, ...(roster.players[id] ?? {}) }));
+
+// Meter/state fields the sim keeps on each player; these carry between rounds.
+const isMeterKey = (k) => k.startsWith("_") || ["HP", "HPmax", "FTG", "POI", "SPI"].includes(k);
 
 function fmtPlayer(p){
   const n = (x)=> Number.isFinite(x) ? x : 0;
@@ -92,156 +78,203 @@ function fmtPlayer(p){
   const g  = (p.gender || "?").toUpperCase();
   const ovr = Math.round((n(p.STR)+n(p.PRC)+n(p.INI)+n(p.RHY)+n(p.GST)+n(p.AWR)+n(p.CMP)+n(p.POS))/8);
   const keys = ["INI","STR","PRC","GST","AWR","RHY","CMP","POS","STM","END"];
-  const core = keys.map(k => `${k}:${String(n(p[k])).padStart(2," ")}`).join(" ");
+  const core = keys.map(k => `${k}:${String(Math.round(n(p[k]))).padStart(3," ")}`).join(" ");
   return `${(p.name||"?").padEnd(10)} | ${el}/${g} | OVR ~ ${String(ovr).padStart(2," ")} | ${core}`;
 }
 function renderTeam(el, team){
-  if (!el) return;
-  el.textContent = team.map(fmtPlayer).join("\n");
+  if (el) el.textContent = team.map(fmtPlayer).join("\n");
 }
 
-/* ---------------- Announcer support ---------------- */
-function synthesizeEventsFromTimeline(timeline = []) {
-  const ev = Array.from({ length: timeline.length }, () => []);
-  for (let t = 1; t < timeline.length; t++) {
-    const prev = Number.isFinite(timeline[t-1]) ? timeline[t-1] : 0;
-    const curr = Number.isFinite(timeline[t])   ? timeline[t]   : 0;
-    const dz = curr - prev;
-    if (Math.abs(dz) > 0.6) {
-      ev[t].push({
-        type: "zone",
-        SIDE: dz > 0 ? "Blue" : "Red",
-        ZONE: (curr >= 0 ? "+" : "") + f1(curr),
-      });
-    }
-  }
-  return ev;
-}
-function renderAnnouncer(result, dt, seed) {
-  const rng    = mulberry32(String(seed) + ":announcer");
-  const events = result?.events ?? synthesizeEventsFromTimeline(result?.timeline ?? []);
-  const lines  = buildAnnouncer(events, dt, result?.timeline ?? [], rng);
-  if (els.log) els.log.textContent = lines.join("\n");
-  return lines;
-}
-
-/* ---------------- Tiny timeline graph ---------------- */
+/* ---------------- Timeline graph ---------------- */
 function drawTimeline(timeline = []) {
   const c = els.graph;
   if (!c || !c.getContext) return;
   const ctx = c.getContext("2d");
-  const W = c.width  || c.clientWidth  || 900;
-  const H = c.height || c.clientHeight || 220;
-  c.width = W; c.height = H;
+  const W = c.width  || 900;
+  const H = c.height || 220;
 
   ctx.clearRect(0,0,W,H);
-  ctx.strokeStyle = "#555"; ctx.lineWidth = 1;
+  ctx.fillStyle = "#fafafa"; ctx.fillRect(0,0,W,H);
+  ctx.strokeStyle = "#bbb"; ctx.lineWidth = 1;
   ctx.beginPath(); ctx.moveTo(0,H/2); ctx.lineTo(W,H/2); ctx.stroke();
 
-  if (!Array.isArray(timeline) || timeline.length === 0) return;
+  ctx.fillStyle = "#2b6cb0"; ctx.font = "12px system-ui, sans-serif";
+  ctx.fillText("Blue +3", 6, 14);
+  ctx.fillStyle = "#c53030";
+  ctx.fillText("Red −3", 6, H - 6);
 
-  ctx.strokeStyle = "#fff"; ctx.lineWidth = 2; ctx.beginPath();
-  for (let i=0;i<timeline.length;i++){
-    const z = Number.isFinite(timeline[i]) ? timeline[i] : 0;
-    const x = (i/(timeline.length-1)) * W;
-    const y = H/2 - (z/3) * (H/2 - 8); // assume zone ≈ [-3,+3]
-    if (i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+  if (!Array.isArray(timeline) || timeline.length < 2) return;
+
+  const xAt = (i) => (i/(timeline.length-1)) * W;
+  const yAt = (z) => H/2 - ((Number.isFinite(z) ? z : 0)/3) * (H/2 - 8); // zone ∈ [-3,+3]
+
+  ctx.lineWidth = 2.5;
+  for (let i=1;i<timeline.length;i++){
+    const a = timeline[i-1], b = timeline[i];
+    ctx.strokeStyle = (a + b) / 2 >= 0 ? "#2b6cb0" : "#c53030";
+    ctx.beginPath(); ctx.moveTo(xAt(i-1), yAt(a)); ctx.lineTo(xAt(i), yAt(b)); ctx.stroke();
   }
-  ctx.stroke();
 }
 
-/* ---------------- First mover ---------------- */
-function firstMoverDecision(_blue,_red,seed){
-  const h = [...String(seed)].reduce((a,c)=>a+c.charCodeAt(0),0);
-  return (h % 2 === 0) ? "blue" : "red";
+/* ---------------- Match state ---------------- */
+let roster = null;
+let match = null;
+let playToken = 0; // cancels an in-progress slow announcer when the user acts again
+
+const seedOf    = () => (els.seed?.value?.trim() || "stormfront42");
+const dtOf      = () => Math.min(10, Math.max(1, parseInt(els.dt?.value || "5", 10) || 5));
+const varPctOf  = () => Math.min(100, Math.max(0, Number(els.variance?.value ?? 30)));
+const cadenceOf = () => Math.min(2000, Math.max(50, parseInt(els.cadence?.value || "280", 10) || 280));
+
+function updateTicks(){ setText(els.ticks, String(Math.max(1, Math.floor(180 / dtOf())))); }
+
+function defaultTeamIds(){
+  const names = Object.keys(roster.teams || {});
+  return { blueIds: roster.teams[names[0]] || [], redIds: roster.teams[names[1] || names[0]] || [] };
 }
 
-/* ---------------- One round ---------------- */
-async function runOneRound({ seed, dt, blueTeam, redTeam, carry }) {
-  const first = firstMoverDecision(blueTeam, redTeam, seed);
+function newMatch(ids = match ? { blueIds: match.blueIds, redIds: match.redIds } : defaultTeamIds()){
+  playToken++;
+  match = {
+    ...ids,
+    blue: buildTeam(roster, ids.blueIds),
+    red:  buildTeam(roster, ids.redIds),
+    round: 1,
+    bw: 0, rw: 0,
+    roundPlayed: false,
+    over: false,
+  };
+  renderTeam(els.blueBox, match.blue);
+  renderTeam(els.redBox,  match.red);
+  setText(els.result, "—");
+  setText(els.summary, "—");
+  setText(els.log, "—");
+  drawTimeline([]);
+  updateButtons();
+}
 
-  const result = simulateRound({
-    seed, dt, blue: blueTeam, red: redTeam, firstMover: first
+function updateButtons(){
+  setText(els.roundNo, String(match.round));
+  if (els.run)   els.run.disabled   = match.roundPlayed || match.over;
+  if (els.next)  els.next.disabled  = !match.roundPlayed || match.over;
+  if (els.reset) els.reset.disabled = false;
+}
+
+/** Apply per-round mood/element/style variance, scaled by the slider (30 = as designed, 0 = off). */
+function variedTeam(team, rng){
+  const k = varPctOf() / 30;
+  if (k === 0) return { team: team.map(p => ({ ...p })), notes: [] };
+  const { team: buffed, notes } = applyRoundVariance(team, rng);
+  const KEYS = ["INI","STR","PRC","GST","AWR","RHY","CMP","POS","STM","END"];
+  const out = buffed.map((q, i) => {
+    const p = team[i];
+    for (const key of KEYS) {
+      if (Number.isFinite(p[key]) && Number.isFinite(q[key])) {
+        q[key] = Math.min(150, Math.max(1, p[key] + (q[key] - p[key]) * k));
+      }
+    }
+    return q;
   });
+  return { team: out, notes };
+}
 
-  renderAnnouncer(result, dt, seed);
+async function playCommentary(lines, token){
+  if (!els.log) return;
+  if (!els.slow?.checked){
+    els.log.textContent = lines.join("\n");
+    return;
+  }
+  els.log.textContent = "";
+  for (const line of lines){
+    if (token !== playToken) return;
+    appendTxt(els.log, line);
+    await sleep(cadenceOf());
+  }
+}
+
+async function runRound(){
+  if (!match || match.roundPlayed || match.over) return;
+  const token = ++playToken;
+  const r    = match.round;
+  const seed = `${seedOf()}:R${r}`;
+  const dt   = dtOf();
+
+  // Variance on per-round copies; meters are copied back to the persistent players afterwards.
+  const vrng = mulberry32(`${seed}:variance`);
+  const vb = variedTeam(match.blue, vrng);
+  const vr = variedTeam(match.red,  vrng);
+
+  const { first } = firstMoverDecision(vb.team, vr.team, mulberry32(`${seed}:first`));
+  const result = simulateRound({ seed, dt, blue: vb.team, red: vr.team, firstMover: first });
+
+  [[match.blue, vb.team], [match.red, vr.team]].forEach(([base, played]) => {
+    played.forEach((q, i) => {
+      for (const k of Object.keys(q)) if (isMeterKey(k)) base[i][k] = q[k];
+    });
+  });
+  match.lastEndFactors = result.endFactors;
+
+  if (result.winner === "Blue") match.bw++;
+  else if (result.winner === "Red") match.rw++;
+  match.roundPlayed = true;
+  if (match.bw >= ROUNDS_TO_WIN || match.rw >= ROUNDS_TO_WIN) match.over = true;
+  updateButtons();
+
   drawTimeline(result.timeline);
 
   const zone = Number.isFinite(result.zone) ? (result.zone >= 0 ? `+${f1(result.zone)}` : f1(result.zone)) : "0.0";
-  setText(els.result, `Round Winner: ${result.winner}\nFinal zone: ${zone}`);
+  const score = `Match: Blue ${match.bw} — Red ${match.rw}`;
+  const matchLine = match.over ? `\n🏆 ${match.bw > match.rw ? "Blue" : "Red"} wins the match!` : "";
+  setText(els.result, `Round ${r} Winner: ${result.winner}\nFinal zone: ${zone}\nFirst mover: ${first}\n${score}${matchLine}`);
 
-  if (els.summary) {
-    const L  = (result.timeline?.length) || 1;
-    const bz = Number.isFinite(result.endFactors?.ticksBlueZone) ? result.endFactors.ticksBlueZone : 0;
-    const rz = Number.isFinite(result.endFactors?.ticksRedZone)  ? result.endFactors.ticksRedZone  : 0;
-    setText(els.summary, `Zone Control — Blue ${Math.round((bz/L)*100)}% / Red ${Math.round((rz/L)*100)}%`);
-  }
+  const summary = [summarizeRound(result, vb.team, vr.team)];
+  const notes = [...vb.notes.map(n => `Blue · ${n}`), ...vr.notes.map(n => `Red · ${n}`)];
+  if (notes.length) summary.push("", "Round form (variance):", ...notes);
+  setText(els.summary, summary.join("\n"));
 
-  const carryNext = recoverBetweenRounds(blueTeam, redTeam, result.endFactors);
-  return { result, carryNext };
+  const lines = buildAnnouncer(result.events, dt, result.timeline, mulberry32(`${seed}:announcer`));
+  lines.push("", `— End of Round ${r}: ${result.winner} — ${score}`);
+  if (matchLine) lines.push(matchLine.trim());
+  await playCommentary(lines, token);
 }
 
-/* ---------------- Match loop ---------------- */
-async function runMatch({ roster, rounds, seed, dt }){
-  const teamIds = Object.keys(roster.teams || {});
-  const blueId = teamIds[0];
-  const redId  = teamIds[1] || teamIds[0];
-
-  const blueTeam = buildTeam(roster, roster.teams[blueId] || []);
-  const redTeam  = buildTeam(roster, roster.teams[redId]  || []);
-
-  renderTeam(els.blueBox, blueTeam);
-  renderTeam(els.redBox,  redTeam);
-
-  if (els.log) els.log.textContent = "";
-
-  let carry = null, bw = 0, rw = 0;
-  for (let r=1; r<=rounds; r++){
-    const { result, carryNext } = await runOneRound({
-      seed: `${seed}:R${r}`, dt, blueTeam, redTeam, carry
-    });
-    if (result.winner === "Blue") bw++;
-    else if (result.winner === "Red") rw++;
-    appendTxt(els.log, `\n— End of Round ${r}: ${result.winner} —`);
-    carry = carryNext;
-  }
-  appendTxt(els.log, `\nFinal: Blue ${bw} — Red ${rw}`);
+function nextRound(){
+  if (!match || !match.roundPlayed || match.over) return;
+  playToken++;
+  recoverBetweenRounds(match.blue, match.red, match.lastEndFactors);
+  renderTeam(els.blueBox, match.blue);
+  renderTeam(els.redBox,  match.red);
+  match.round++;
+  match.roundPlayed = false;
+  setText(els.log, `Round ${match.round} — ready. Between-round recovery applied.`);
+  updateButtons();
 }
 
 /* ---------------- Bootstrap ---------------- */
 (async function init(){
-  setText(els.result, "—");
-  setText(els.summary, "—");
-  setText(els.log, "—");
   setText(els.boot, "Loading rosters…");
-
-  let roster;
   try {
     roster = await loadRoster();
   } catch (e) {
     console.error("Roster load error:", e);
-    setText(els.log, "❌ Could not load rosters. Check Console → Network for which roster url 404'd.");
+    setText(els.log, "❌ Could not load rosters. Check the console for details.");
     return;
   }
 
-  const seedOf = () => (els.seed?.value?.trim() || `stormfront-${Date.now()}`);
-  const dtOf   = () => Math.max(1, parseInt(els.dt?.value || "5", 10));
+  updateTicks();
+  els.dt?.addEventListener("input", updateTicks);
 
-  const startOne = async () => {
-    if (els.log) els.log.textContent = "";
-    await runMatch({ roster, rounds: 1, seed: seedOf(), dt: dtOf() });
-  };
+  newMatch(defaultTeamIds());
 
-  if (els.run)  els.run.onclick  = startOne;
-  if (els.next) els.next.onclick = startOne;
-  if (els.reset) els.reset.onclick = () => {
-    setText(els.log, "—");
-    setText(els.result, "—");
-    setText(els.summary, "—");
-    drawTimeline([0,0]);
-  };
+  if (els.run)   els.run.onclick   = runRound;
+  if (els.next)  els.next.onclick  = nextRound;
+  if (els.reset) els.reset.onclick = () => newMatch();
 
-  // Enable buttons now that roster is in
-  [els.run, els.next, els.reset].forEach(b => { if (b) b.disabled = false; });
+  setupTeamModal(
+    roster,
+    () => ({ blueIds: match.blueIds, redIds: match.redIds }),
+    ({ blueIds, redIds }) => newMatch({ blueIds, redIds })
+  );
+
   setText(els.boot, "Rosters loaded.");
 })();
