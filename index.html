@@ -40,6 +40,7 @@
         <button id="runBtn" disabled>Run Round (<span id="roundNo">1</span>)</button>
         <button id="nextBtn" disabled>Next Round</button>
         <button id="resetBtn" disabled>Reset Match</button>
+        <button id="teamsBtn">Manage Teams</button>
         <span id="boot" class="muted" style="margin-left:8px">Loading rosters…</span>
       </div>
     </div>
@@ -50,8 +51,6 @@
     </div>
   </div>
 
-<!-- Controls card: add this button -->
-<button id="teamsBtn">Manage Teams</button>
   
   <div class="row" style="margin-top:16px">
     <div class="card">
@@ -91,10 +90,10 @@
   .modal .footer{padding:12px 16px;border-top:1px solid #eee;display:flex;gap:8px;justify-content:flex-end}
   .team-card{border:1px solid #eee;border-radius:10px;padding:12px}
   .team-card h4{margin:0 0 8px}
-  .row{display:flex;gap:8px;align-items:center;margin:6px 0}
-  select,button,input{padding:6px;border-radius:6px;border:1px solid #ccc}
-  .preset-row{display:flex;gap:8px;align-items:center;margin-bottom:8px}
-  .muted{color:#666;font-size:12px}
+  .modal .row{display:flex;gap:8px;align-items:center;margin:6px 0}
+  .modal select,.modal button,.modal input{padding:6px;border-radius:6px;border:1px solid #ccc}
+  .modal .preset-row{display:flex;gap:8px;align-items:center;margin-bottom:8px}
+  .modal .muted{color:#666;font-size:12px}
 </style>
 
 <div id="teamsModal" class="modal-backdrop" aria-hidden="true">

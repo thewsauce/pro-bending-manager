@@ -139,8 +139,9 @@ function opposedHit(rng, atk, def, act){
 
   const AQscale = 40;
   const HIT = Math.max(0, (ps - 0.5 + crit) * AQscale);
+  const dodged = eps < -2*sigma;
 
-  return { HIT, ZS_bias, ps };
+  return { HIT, ZS_bias, ps, crit: crit > 0, dodged };
 }
 
 // ---------- split damage, apply guard/broken ----------
@@ -208,15 +209,18 @@ function recoveryStep(b, underAttack){
   if (b._shaken && b.SPI >= 60) b._shaken = false;
 }
 function secondWindCheck(b, rng){
-  if (b.SPI > 0 || b._usedSecondWind) return;
+  if (b.SPI > 0 || b._usedSecondWind) return null;
   const p = clamp(0.35 + 0.35*nh(b.CMP) + 0.2*nh(b.RHY) + 0.1*nh(b.AWR), 0, 0.9);
+  let ok = false;
   if (rng() < p){
     b.SPI = 120;
     b._auraGQTicks = 3;
+    ok = true;
   } else {
     b._shaken = true;
   }
   b._usedSecondWind = true;
+  return ok ? "secondwind" : "failwind";
 }
 
 // ---------- Export: simulate a single 180s round ----------
@@ -239,6 +243,7 @@ export function simulateRound(opts){
   let M = (firstMover === "blue") ? +0.12 : (firstMover === "red" ? -0.12 : 0);
   let zone = 0;
   const timeline = [];
+  const events = [];   // per-tick announcer events: {type, A, D}
   const lines = [];
 
   let ticksBlueZone = 0, ticksRedZone = 0, maxSwingMag = 0, maxSwingIdx = -1, maxSwingDir = 0;
@@ -253,6 +258,7 @@ export function simulateRound(opts){
     const p_act_blue = clamp(0.5 + 0.35*M, 0.05, 0.95);
     const p_act_red  = 1 - p_act_blue;
 
+    const tickEv = [];
     let teamImpactBlue = 0, teamImpactRed = 0;
     let teamZpushBlue = 0, teamZpushRed = 0;
 
@@ -269,10 +275,15 @@ export function simulateRound(opts){
       const D = actingSide === "blue" ? leadRed  : leadBlue;
 
       const act = chooseAction(rng, A);
-      const { HIT, ZS_bias } = opposedHit(rng, A, D, act);
+      const { HIT, ZS_bias, crit, dodged } = opposedHit(rng, A, D, act);
 
       const prevZoneTier = zoneIndex(D.FTG);
       const { hpDmg, ftgDmg, level } = applyGuardAndDamage(A, D, act, HIT);
+
+      const names = { A: A.name ?? "?", D: D.name ?? "?" };
+      if (dodged) tickEv.push({ type: "dodge", ...names });
+      else if (crit && hpDmg + ftgDmg > 0) tickEv.push({ type: "crit", ...names });
+      else if (level > 0 && HIT >= 12) tickEv.push({ type: "guard", ...names });
 
       D.HP  = Math.max(0, D.HP  - hpDmg);
       D.FTG = Math.max(0, D.FTG - ftgDmg);
@@ -289,7 +300,11 @@ export function simulateRound(opts){
       } else {
         D.SPI = clamp(D.SPI - lowFtgDamp * (5 + 3*(1-nh(D.CMP))) * HIT_norm, 0, 200);
       }
-      if (D.SPI === 0) secondWindCheck(D, rng);
+      if (D.SPI === 0){
+        const sw = secondWindCheck(D, rng);
+        if (sw) tickEv.push({ type: sw, ...names });
+      }
+      if (D.HP <= 0 || D.FTG <= 0) tickEv.push({ type: "ko", ...names });
 
       let zpush = (ftgDmg / 50) * ZS_bias;
       const newZoneTier = zoneIndex(D.FTG);
@@ -330,6 +345,7 @@ export function simulateRound(opts){
     zone = clamp(zone + Δ_zone + 0.07*M, -3, 3);
 
     timeline.push(zone);
+    events.push(tickEv);
     if (zone > 0) ticksBlueZone++; else if (zone < 0) ticksRedZone++;
 
     const mag = Math.abs(Δ_zone + 0.07*M);
@@ -352,7 +368,7 @@ export function simulateRound(opts){
     }
   };
 
-  return { winner, zone:+zone.toFixed(3), lines, timeline, endFactors };
+  return { winner, zone:+zone.toFixed(3), lines, timeline, events, endFactors };
 }
 
 // ---------- Export: between-round recovery ----------
